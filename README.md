@@ -56,3 +56,10 @@ data.
 
 The tests need the database. They use a temporary schema that is deleted
 afterwards, so they never touch the real tables.
+
+## Login
+
+`POST /auth/signup` and `POST /auth/login` return a token that lasts 12 hours.
+Send it as `Authorization: Bearer <token>`. The database stores only a hash of the
+token and of each password. After 5 failed logins for an email, it is blocked for
+up to 15 minutes. That count is kept in memory, so run a single backend process.

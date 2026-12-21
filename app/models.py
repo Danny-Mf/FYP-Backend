@@ -120,3 +120,13 @@ class User(CommonColumns, Base):
         )
     )
     is_active: Mapped[bool] = mapped_column(server_default=text("true"))
+
+
+class UserSession(CommonColumns, Base):
+    """One login. Deleting the row logs that person out."""
+
+    __tablename__ = "sessions"
+
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
+    token_hash: Mapped[str] = mapped_column(String(64), unique=True)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))

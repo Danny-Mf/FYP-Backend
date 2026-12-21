@@ -1,7 +1,7 @@
 from alembic import command
 from sqlalchemy import inspect
 
-TABLES = {"organisations", "branches", "users"}
+TABLES = {"organisations", "branches", "users", "sessions"}
 
 
 def test_migrations_can_be_applied_undone_and_repeated(empty_schema, migrate):

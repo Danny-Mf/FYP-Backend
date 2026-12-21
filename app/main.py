@@ -3,11 +3,12 @@ import logging
 from fastapi import FastAPI
 from sqlalchemy.exc import SQLAlchemyError
 
-from app import database
+from app import auth, database
 
 logger = logging.getLogger("uvicorn.error")
 
 app = FastAPI(title="Supermarket Expiry System API")
+app.include_router(auth.router)
 
 
 @app.get("/health")
