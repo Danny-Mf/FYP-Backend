@@ -15,12 +15,16 @@ You need Python and PostgreSQL.
 python -m venv .venv
 .venv\Scripts\python -m pip install -r requirements-dev.txt
 .venv\Scripts\python scripts\setup_database.py
+.venv\Scripts\python -m alembic upgrade head
 ```
 
 `setup_database.py` asks for your PostgreSQL admin password. It uses it once to
 create the database and never saves it. The project gets its own user, and those
 details are stored in `.env`, which Git ignores. If PostgreSQL is not on port
 5432, add `--port` and the number.
+
+The last command creates the tables. Run it again whenever new migrations are
+added.
 
 ## Run
 
@@ -30,8 +34,25 @@ details are stored in `.env`, which Git ignores. If PostgreSQL is not on port
 
 The API documentation is at http://127.0.0.1:8000/docs.
 
+## Database changes
+
+The tables are defined in `app/models.py`. Each change to them needs a migration
+in `migrations/versions`:
+
+```powershell
+.venv\Scripts\python -m alembic revision --autogenerate --rev-id 0002 -m "describe the change"
+.venv\Scripts\python -m alembic upgrade head
+```
+
+Use the next free number for `--rev-id`, and read the generated file before
+applying it. `alembic downgrade -1` undoes the latest migration, which can delete
+data.
+
 ## Test
 
 ```powershell
 .venv\Scripts\python -m pytest
 ```
+
+The tests need the database. They use a temporary schema that is deleted
+afterwards, so they never touch the real tables.
