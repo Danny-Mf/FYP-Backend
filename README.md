@@ -63,3 +63,12 @@ afterwards, so they never touch the real tables.
 Send it as `Authorization: Bearer <token>`. The database stores only a hash of the
 token and of each password. After 5 failed logins for an email, it is blocked for
 up to 15 minutes. That count is kept in memory, so run a single backend process.
+
+## Staff and branches
+
+Only admins can use `/staff` and `/branches`, and only for their own organisation.
+An admin gives each new person a temporary password. Until it is replaced through
+`POST /auth/change-password`, that person cannot use the rest of the system.
+
+For new endpoints, use the `ReadyUser` or `Admin` type from `app/auth.py`, and
+always filter by the user's `organisation_id`.

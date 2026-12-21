@@ -119,6 +119,8 @@ class User(CommonColumns, Base):
             values_callable=lambda roles: [role.value for role in roles],
         )
     )
+    # True while the user still has a temporary password set by an admin.
+    must_change_password: Mapped[bool] = mapped_column(server_default=text("false"))
     is_active: Mapped[bool] = mapped_column(server_default=text("true"))
 
 

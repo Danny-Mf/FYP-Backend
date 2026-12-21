@@ -1,13 +1,8 @@
 from datetime import UTC, datetime, timedelta
 
 import pytest
-from fastapi.testclient import TestClient
 from sqlalchemy import func, select, update
-from sqlalchemy.orm import Session
 
-from app import auth
-from app.database import get_session
-from app.main import app
 from app.models import Branch, Organisation, User, UserRole, UserSession
 from app.security import LoginLimiter
 
@@ -21,18 +16,6 @@ SIGNUP = {
     "password": "correct horse",
 }
 LOGIN = {"email": SIGNUP["email"], "password": SIGNUP["password"]}
-
-
-@pytest.fixture
-def client(session, monkeypatch):
-    def use_test_database():
-        with Session(session.get_bind()) as db:
-            yield db
-
-    monkeypatch.setattr(auth, "login_limiter", LoginLimiter(5, 900))
-    app.dependency_overrides[get_session] = use_test_database
-    yield TestClient(app)
-    app.dependency_overrides.clear()
 
 
 @pytest.fixture
@@ -58,10 +41,12 @@ def test_signup_creates_everything_and_logs_in(client, session, token):
     assert user.branch_id is None
     assert user.organisation_id == branch.organisation_id == organisation.id
     assert get_me(client, token).json() == {
+        "id": user.id,
         "full_name": "Test Admin",
         "email": "admin@example.com",
         "role": "admin",
         "organisation_name": "Test Market",
+        "must_change_password": False,
     }
 
 
@@ -172,3 +157,43 @@ def test_deactivating_ends_access_immediately(client, session, token, model):
 def test_me_without_a_valid_login(client):
     assert client.get("/auth/me").status_code == 401
     assert get_me(client, "made-up").status_code == 401
+
+
+def change_password(client, token, current, new):
+    return client.post(
+        "/auth/change-password",
+        headers={"Authorization": f"Bearer {token}"},
+        json={"current_password": current, "new_password": new},
+    )
+
+
+def test_change_password_logs_out_other_devices(client, token):
+    other = client.post("/auth/login", json=LOGIN).json()["token"]
+    changed = change_password(client, token, LOGIN["password"], "a new one")
+    assert changed.status_code == 204
+    assert get_me(client, token).status_code == 200
+    assert get_me(client, other).status_code == 401
+    assert client.post("/auth/login", json=LOGIN).status_code == 401
+    new_login = {**LOGIN, "password": "a new one"}
+    assert client.post("/auth/login", json=new_login).status_code == 200
+
+
+@pytest.mark.parametrize(
+    ("current", "new", "code"),
+    [
+        ("wrong", "a new one", 409),
+        (LOGIN["password"], LOGIN["password"], 409),
+        (LOGIN["password"], "short", 422),
+    ],
+)
+def test_change_password_rejections(client, token, current, new, code):
+    assert change_password(client, token, current, new).status_code == code
+    assert client.post("/auth/login", json=LOGIN).status_code == 200
+
+
+def test_change_password_guesses_are_limited(client, token):
+    codes = [
+        change_password(client, token, "wrong", "a new one").status_code
+        for _ in range(6)
+    ]
+    assert codes == [409] * 5 + [429]
