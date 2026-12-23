@@ -6,3 +6,12 @@ pydantic-settings==2.16.4
 alembic==1.20.1
 argon2-cffi==25.1.0
 email-validator==2.4.0
+numpy==2.5.5
+pandas==3.1.2
+statsmodels==0.15.0
+scikit-learn==1.10.0
+openpyxl==3.1.5
+reportlab==5.2.0
+apscheduler==3.11.4
+tzdata==2026.6
+python-multipart==0.0.37

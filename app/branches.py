@@ -1,3 +1,5 @@
+"""Branches of a shop. Everyone sees the branches they work in; owners manage them."""
+
 from typing import Annotated
 
 from fastapi import APIRouter, HTTPException, status
@@ -5,9 +7,11 @@ from pydantic import BaseModel, ConfigDict
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from app.auth import Admin, DatabaseSession
+from app import audit
 from app.fields import RowId, text_field
-from app.models import Branch, Organisation, User
+from app.models import Batch, Branch, Organisation, User
+from app.scope import AnyStaff, Owner
+from app.setup_defaults import add_default_zones
 
 router = APIRouter(prefix="/branches", tags=["branches"])
 
@@ -31,10 +35,10 @@ class BranchResponse(BaseModel):
 
 
 def lock_organisation(db: Session, organisation_id: int) -> None:
-    """Make branch and staff changes in one organisation wait for each other.
+    """Make changes in one shop that depend on each other wait their turn.
 
     Without this, two changes at the same moment could together break a rule that
-    each one respects, such as keeping one active admin.
+    each one respects, such as keeping one active owner.
     """
     db.execute(
         select(Organisation.id)
@@ -70,47 +74,49 @@ def check_name_is_free(
 
 
 @router.get("")
-def list_branches(admin: Admin, db: DatabaseSession) -> list[BranchResponse]:
-    return db.scalars(
-        select(Branch)
-        .where(Branch.organisation_id == admin.organisation_id)
-        .order_by(func.lower(Branch.name), Branch.id)
-    ).all()
+def list_branches(ctx: AnyStaff) -> list[BranchResponse]:
+    """Owners see every branch, active or not. Others see the ones they work in."""
+    query = select(Branch).where(Branch.organisation_id == ctx.org_id)
+    if ctx.role.value != "admin":
+        query = query.where(Branch.id.in_(ctx.branch_ids))
+    return ctx.db.scalars(query.order_by(func.lower(Branch.name), Branch.id)).all()
 
 
 @router.post("", status_code=status.HTTP_201_CREATED)
-def add_branch(
-    data: BranchRequest, admin: Admin, db: DatabaseSession
-) -> BranchResponse:
-    lock_organisation(db, admin.organisation_id)
-    check_name_is_free(db, admin.organisation_id, data.name)
-    branch = Branch(organisation_id=admin.organisation_id, **data.model_dump())
-    db.add(branch)
-    db.commit()
+def add_branch(data: BranchRequest, ctx: Owner) -> BranchResponse:
+    lock_organisation(ctx.db, ctx.org_id)
+    check_name_is_free(ctx.db, ctx.org_id, data.name)
+    branch = Branch(organisation_id=ctx.org_id, **data.model_dump())
+    ctx.db.add(branch)
+    ctx.db.flush()
+    add_default_zones(ctx.db, branch)
+    audit.record(ctx.db, ctx.user, "branch_added", "branch", branch.id, new=data.model_dump())
+    ctx.db.commit()
     return branch
 
 
 @router.put("/{branch_id}")
-def edit_branch(
-    branch_id: RowId, data: BranchRequest, admin: Admin, db: DatabaseSession
-) -> BranchResponse:
-    lock_organisation(db, admin.organisation_id)
-    branch = find_branch(db, admin.organisation_id, branch_id)
-    check_name_is_free(db, admin.organisation_id, data.name, ignore_id=branch.id)
+def edit_branch(branch_id: RowId, data: BranchRequest, ctx: Owner) -> BranchResponse:
+    lock_organisation(ctx.db, ctx.org_id)
+    branch = find_branch(ctx.db, ctx.org_id, branch_id)
+    check_name_is_free(ctx.db, ctx.org_id, data.name, ignore_id=branch.id)
+    before = audit.snapshot(branch, ["name", "location"])
     branch.name = data.name
     branch.location = data.location
-    db.commit()
+    old, new = audit.changes(before, audit.snapshot(branch, ["name", "location"]))
+    audit.record(ctx.db, ctx.user, "branch_edited", "branch", branch.id, old, new)
+    ctx.db.commit()
     return branch
 
 
 @router.put("/{branch_id}/active")
 def set_branch_active(
-    branch_id: RowId, data: ActiveRequest, admin: Admin, db: DatabaseSession
+    branch_id: RowId, data: ActiveRequest, ctx: Owner
 ) -> BranchResponse:
-    lock_organisation(db, admin.organisation_id)
-    branch = find_branch(db, admin.organisation_id, branch_id)
+    lock_organisation(ctx.db, ctx.org_id)
+    branch = find_branch(ctx.db, ctx.org_id, branch_id)
     if not data.is_active:
-        active_user_id = db.scalar(
+        active_user_id = ctx.db.scalar(
             select(User.id).where(User.branch_id == branch.id, User.is_active).limit(1)
         )
         if active_user_id is not None:
@@ -118,6 +124,21 @@ def set_branch_active(
                 status.HTTP_409_CONFLICT,
                 "This branch still has active staff. Move or deactivate them first.",
             )
+        stock_id = ctx.db.scalar(
+            select(Batch.id)
+            .where(Batch.branch_id == branch.id, Batch.qty_remaining > 0)
+            .limit(1)
+        )
+        if stock_id is not None:
+            raise HTTPException(
+                status.HTTP_409_CONFLICT,
+                "This branch still holds stock. Sell, move or remove it first.",
+            )
     branch.is_active = data.is_active
-    db.commit()
+    audit.record(
+        ctx.db, ctx.user,
+        "branch_reactivated" if data.is_active else "branch_deactivated",
+        "branch", branch.id,
+    )
+    ctx.db.commit()
     return branch

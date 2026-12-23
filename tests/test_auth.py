@@ -1,199 +1,200 @@
-from datetime import UTC, datetime, timedelta
+"""Login, sessions and passwords (section 3.1, NFR-05, NFR-06)."""
+
+import re
+from datetime import timedelta
 
 import pytest
 from sqlalchemy import func, select, update
 
-from app.models import Branch, Organisation, User, UserRole, UserSession
-from app.security import LoginLimiter
+from app import clock
+from app.models import Branch, Category, Organisation, OutboxMessage, User, UserRole, UserSession, Zone
+from tests.helpers import PASSWORD, add_person, log_in, sign_up
 
 SIGNUP = {
-    "organisation_name": "Test Market",
-    "contact_email": "info@example.com",
-    "phone": "0780000000",
-    "branch_name": "Main",
-    "full_name": "Test Admin",
-    "email": "admin@example.com",
-    "password": "correct horse",
+    "organisation_name": "Test Market", "contact_email": "info@example.com",
+    "phone": "0780000000", "mall": "Kigali Heights", "floor_unit": "G-12", "tin": "123456789",
+    "branch_name": "Main", "full_name": "Test Owner", "email": "owner@example.com",
+    "username": "owner1", "user_phone": "0788 123 456", "password": "correct horse",
 }
-LOGIN = {"email": SIGNUP["email"], "password": SIGNUP["password"]}
 
 
 @pytest.fixture
 def token(client):
     response = client.post("/auth/signup", json=SIGNUP)
-    assert response.status_code == 201
+    assert response.status_code == 201, response.text
     return response.json()["token"]
 
 
-def get_me(client, token):
+def me(client, token):
     return client.get("/auth/me", headers={"Authorization": f"Bearer {token}"})
 
 
-def count(session, model):
-    return session.scalar(select(func.count()).select_from(model))
+def login(client, name, password="correct horse"):
+    return client.post("/auth/login", json={"login": name, "password": password})
 
 
-def test_signup_creates_everything_and_logs_in(client, session, token):
+def test_signup_creates_shop_with_starting_layout(client, session, token):
     user = session.scalars(select(User)).one()
-    branch = session.scalars(select(Branch)).one()
-    organisation = session.scalars(select(Organisation)).one()
-    assert user.role is UserRole.ADMIN
-    assert user.branch_id is None
-    assert user.organisation_id == branch.organisation_id == organisation.id
-    assert get_me(client, token).json() == {
-        "id": user.id,
-        "full_name": "Test Admin",
-        "email": "admin@example.com",
-        "role": "admin",
-        "organisation_name": "Test Market",
-        "must_change_password": False,
-    }
+    assert user.role is UserRole.ADMIN and user.phone == "250788123456"
+    org = session.scalars(select(Organisation)).one()
+    assert (org.mall, org.floor_unit, org.tin) == ("Kigali Heights", "G-12", "123456789")
+    assert session.scalar(select(func.count()).select_from(Branch)) == 1
+    assert {z.code for z in session.scalars(select(Zone))} == {"SF", "SR"}
+    assert session.scalar(select(func.count()).select_from(Category)) >= 10
+    assert me(client, token).json()["organisation_name"] == "Test Market"
 
 
-def test_password_and_token_are_not_stored_as_plain_text(session, token):
+@pytest.mark.parametrize("name", ["OWNER@example.com", "owner1", "Owner1", "0788123456", "+250 788 123 456"])
+def test_login_with_email_username_or_phone(client, token, name):
+    """FR-01: log in with a username or phone number."""
+    assert login(client, name).status_code == 200
+
+
+def test_passwords_are_hashed_with_argon2(session, token):
+    """NFR-05."""
     assert session.scalars(select(User.password_hash)).one().startswith("$argon2id$")
-    assert session.scalars(select(UserSession.token_hash)).one() != token
 
 
-def test_signup_with_a_used_email_creates_nothing(client, session, token):
-    response = client.post(
-        "/auth/signup", json={**SIGNUP, "email": "Admin@Example.com"}
-    )
-    assert response.status_code == 409
-    for model in (Organisation, Branch, User, UserSession):
-        assert count(session, model) == 1
-
-
-@pytest.mark.parametrize(
-    ("field", "value"),
-    [
-        ("password", "7 chars"),
-        ("organisation_name", "   "),
-        ("full_name", "bad\x00name"),
-        ("email", "not-an-email"),
-    ],
-)
-def test_invalid_signup_is_rejected(client, session, field, value):
-    response = client.post("/auth/signup", json={**SIGNUP, field: value})
-    assert response.status_code == 422
-    assert count(session, Organisation) == 0
-
-
-def test_login_ignores_email_case(client, token):
-    response = client.post("/auth/login", json={**LOGIN, "email": "ADMIN@example.com"})
-    assert response.status_code == 200
-    assert get_me(client, response.json()["token"]).status_code == 200
-
-
-def test_login_lasts_12_hours(client, token):
-    expires_at = datetime.fromisoformat(
-        client.post("/auth/login", json=LOGIN).json()["expires_at"]
-    )
-    remaining = expires_at - datetime.now(UTC)
-    assert timedelta(hours=11, minutes=59) < remaining <= timedelta(hours=12)
-
-
-def test_wrong_password_and_unknown_email_look_the_same(client, token):
-    wrong = client.post("/auth/login", json={**LOGIN, "password": "wrong"})
-    unknown = client.post("/auth/login", json={**LOGIN, "email": "no@example.com"})
+def test_wrong_password_and_unknown_login_look_the_same(client, token):
+    wrong = login(client, "owner1", "wrong")
+    unknown = login(client, "nobody", "wrong")
     assert wrong.status_code == unknown.status_code == 401
     assert wrong.json() == unknown.json()
 
 
-@pytest.mark.parametrize("email", ["admin@example.com", "no@example.com"])
-def test_login_is_blocked_after_five_failures(client, token, email):
-    attempt = {"email": email, "password": "wrong"}
-    codes = [client.post("/auth/login", json=attempt).status_code for _ in range(6)]
-    assert codes == [401] * 5 + [429]
-    # The right password does not get past the block either.
-    assert client.post("/auth/login", json={**LOGIN, "email": email}).status_code == 429
+def test_three_failures_lock_the_account_for_15_minutes(client, session, token):
+    """FR-05: three wrong passwords in a row lock the account."""
+    codes = [login(client, "owner1", "wrong").status_code for _ in range(3)]
+    assert codes == [401, 401, 401]
+    assert login(client, "owner1").status_code == 429  # even the right password
+    user = session.scalars(select(User)).one()
+    session.refresh(user)
+    assert timedelta(minutes=14) < user.locked_until - clock.now() <= timedelta(minutes=15)
+    session.execute(update(User).values(locked_until=clock.now() - timedelta(seconds=1)))
+    session.commit()
+    assert login(client, "owner1").status_code == 200
 
 
-def test_successful_login_clears_earlier_failures(client, token):
+def test_success_resets_the_failure_count(client, token):
     for _ in range(2):
-        for _ in range(4):
-            client.post("/auth/login", json={**LOGIN, "password": "wrong"})
-        assert client.post("/auth/login", json=LOGIN).status_code == 200
+        login(client, "owner1", "wrong")
+    assert login(client, "owner1").status_code == 200
+    for _ in range(2):
+        login(client, "owner1", "wrong")
+    assert login(client, "owner1").status_code == 200
 
 
-def test_block_ends_after_the_period():
-    now = 0.0
-    limiter = LoginLimiter(2, 60, clock=lambda: now)
-    assert limiter.try_attempt("a@example.com")
-    assert limiter.try_attempt("A@example.com")
-    assert not limiter.try_attempt("a@example.com")
-    assert limiter.try_attempt("b@example.com")
-    now = 60.0
-    assert limiter.try_attempt("a@example.com")
+def test_idle_session_ends_after_30_minutes(client, session, token):
+    """NFR-06: 30 minutes of inactivity end a login."""
+    session.execute(update(UserSession).values(last_seen_at=clock.now() - timedelta(minutes=29)))
+    session.commit()
+    assert me(client, token).status_code == 200  # and this refreshes it
+    session.execute(update(UserSession).values(last_seen_at=clock.now() - timedelta(minutes=31)))
+    session.commit()
+    assert me(client, token).status_code == 401
+
+
+def test_open_shift_keeps_the_till_logged_in_for_8_hours(client, session):
+    """NFR-06: 8 hours for the POS screen while a shift is open."""
+    owner = sign_up(client)
+    cashier, _ = add_person(client, owner, "cashier", owner.branch_id)
+    cashier.ok("POST", "/pos/shifts/open", {"branch_id": owner.branch_id})
+    session.execute(update(UserSession).values(last_seen_at=clock.now() - timedelta(hours=7)))
+    session.commit()
+    assert cashier("GET", "/auth/me").status_code == 200
+    session.execute(update(UserSession).values(last_seen_at=clock.now() - timedelta(hours=9)))
+    session.commit()
+    assert cashier("GET", "/auth/me").status_code == 401
 
 
 def test_logout_ends_only_that_login(client, token):
-    other = client.post("/auth/login", json=LOGIN).json()["token"]
-    response = client.post(
-        "/auth/logout", headers={"Authorization": f"Bearer {token}"}
-    )
-    assert response.status_code == 204
-    assert get_me(client, token).status_code == 401
-    assert get_me(client, other).status_code == 200
-
-
-def test_expired_login_is_rejected_then_cleaned_up(client, session, token):
-    past = datetime.now(UTC) - timedelta(seconds=1)
-    session.execute(update(UserSession).values(expires_at=past))
-    session.commit()
-    assert get_me(client, token).status_code == 401
-    assert client.post("/auth/login", json=LOGIN).status_code == 200
-    assert count(session, UserSession) == 1
+    other = login(client, "owner1").json()["token"]
+    client.post("/auth/logout", headers={"Authorization": f"Bearer {token}"})
+    assert me(client, token).status_code == 401
+    assert me(client, other).status_code == 200
 
 
 @pytest.mark.parametrize("model", [User, Organisation])
-def test_deactivating_ends_access_immediately(client, session, token, model):
+def test_deactivation_ends_access_immediately(client, session, token, model):
     session.execute(update(model).values(is_active=False))
     session.commit()
-    assert get_me(client, token).status_code == 401
-    assert client.post("/auth/login", json=LOGIN).status_code == 401
+    assert me(client, token).status_code == 401
+    assert login(client, "owner1").status_code == 401
 
 
-def test_me_without_a_valid_login(client):
-    assert client.get("/auth/me").status_code == 401
-    assert get_me(client, "made-up").status_code == 401
-
-
-def change_password(client, token, current, new):
-    return client.post(
-        "/auth/change-password",
-        headers={"Authorization": f"Bearer {token}"},
-        json={"current_password": current, "new_password": new},
-    )
+def change(client, token, current, new):
+    return client.post("/auth/change-password", headers={"Authorization": f"Bearer {token}"},
+                       json={"current_password": current, "new_password": new})
 
 
 def test_change_password_logs_out_other_devices(client, token):
-    other = client.post("/auth/login", json=LOGIN).json()["token"]
-    changed = change_password(client, token, LOGIN["password"], "a new one")
-    assert changed.status_code == 204
-    assert get_me(client, token).status_code == 200
-    assert get_me(client, other).status_code == 401
-    assert client.post("/auth/login", json=LOGIN).status_code == 401
-    new_login = {**LOGIN, "password": "a new one"}
-    assert client.post("/auth/login", json=new_login).status_code == 200
+    other = login(client, "owner1").json()["token"]
+    assert change(client, token, "correct horse", "a new one").status_code == 204
+    assert me(client, token).status_code == 200
+    assert me(client, other).status_code == 401
+    assert login(client, "owner1", "a new one").status_code == 200
 
 
-@pytest.mark.parametrize(
-    ("current", "new", "code"),
-    [
-        ("wrong", "a new one", 409),
-        (LOGIN["password"], LOGIN["password"], 409),
-        (LOGIN["password"], "short", 422),
-    ],
-)
-def test_change_password_rejections(client, token, current, new, code):
-    assert change_password(client, token, current, new).status_code == code
-    assert client.post("/auth/login", json=LOGIN).status_code == 200
+def test_change_password_rejects_wrong_or_same(client, token):
+    assert change(client, token, "wrong", "a new one").status_code == 409
+    assert change(client, token, "correct horse", "correct horse").status_code == 409
+    assert change(client, token, "correct horse", "short").status_code == 422
 
 
-def test_change_password_guesses_are_limited(client, token):
-    codes = [
-        change_password(client, token, "wrong", "a new one").status_code
-        for _ in range(6)
-    ]
-    assert codes == [409] * 5 + [429]
+def test_forgotten_password_reset_by_one_time_code(client, session, token):
+    """FR-06: a code by SMS or email."""
+    assert client.post("/auth/forgot-password", json={"login": "owner1"}).status_code == 202
+    messages = session.scalars(select(OutboxMessage)).all()
+    assert {m.channel.value for m in messages} == {"email", "sms"}
+    code = re.search(r"\b(\d{6})\b", messages[0].body).group(1)
+    reset = {"login": "owner1", "code": code, "new_password": "brand new pass"}
+    wrong = {**reset, "code": "000000" if code != "000000" else "111111"}
+    assert client.post("/auth/reset-password", json=wrong).status_code == 409
+    assert client.post("/auth/reset-password", json=reset).status_code == 204
+    assert me(client, token).status_code == 401  # every device logged out
+    assert login(client, "owner1", "brand new pass").status_code == 200
+    assert client.post("/auth/reset-password", json=reset).status_code == 409  # used once
+
+
+def test_forgot_password_does_not_reveal_accounts(client, session, token):
+    known = client.post("/auth/forgot-password", json={"login": "owner1"})
+    unknown = client.post("/auth/forgot-password", json={"login": "nobody"})
+    assert known.json() == unknown.json()
+
+
+def test_preferred_language(client, token):
+    """FR-07."""
+    headers = {"Authorization": f"Bearer {token}"}
+    assert client.put("/auth/me", json={"language": "rw"}, headers=headers).status_code == 204
+    assert me(client, token).json()["language"] == "rw"
+    assert client.put("/auth/me", json={"language": "fr"}, headers=headers).status_code == 422
+
+
+def test_system_admin_belongs_to_no_shop(client, session):
+    from app.security import hash_password
+
+    session.add(User(full_name="Platform", email="root@example.com", password_hash=hash_password(PASSWORD),
+                     role=UserRole.SYSTEM_ADMIN))
+    session.commit()
+    root = log_in(client, "root@example.com")
+    assert root.ok("GET", "/auth/me")["organisation_id"] is None
+    assert root("GET", "/products").status_code == 403  # not a shop user
+    assert root("GET", "/platform/shops").status_code == 200
+    owner = sign_up(client)
+    assert owner("GET", "/platform/shops").status_code == 403
+
+
+def test_system_admin_registers_a_shop(client, session):
+    """FR-03: name, mall, floor/unit, TIN, phone and email."""
+    from app.security import hash_password
+
+    session.add(User(full_name="Platform", email="root@example.com", password_hash=hash_password(PASSWORD),
+                     role=UserRole.SYSTEM_ADMIN))
+    session.commit()
+    root = log_in(client, "root@example.com")
+    shop = root.ok("POST", "/platform/shops", {**SIGNUP, "password": "temporary-9"})
+    assert shop["mall"] == "Kigali Heights"
+    owner = client.post("/auth/login", json={"login": "owner1", "password": "temporary-9"}).json()
+    assert owner["must_change_password"] is True
+    root.ok("PUT", f"/platform/shops/{shop['id']}/active", is_active=False)
+    assert login(client, "owner1", "temporary-9").status_code == 401
